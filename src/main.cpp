@@ -30,13 +30,14 @@
 #define TARGET_TEMP          5.0      // Target temperature in °C
 #define PID_SAMPLE_TIME      100      // PID sample time in milliseconds
 
-// PID tuning parameters (reasonable defaults for temperature control)
-double Kp = 30.0;   // Proportional gain - aggressive for temperature control
-double Ki = 0.0;    // Integral gain - moderate to eliminate steady-state error
-double Kd = 0.0;    // Derivative gain - helps reduce overshoot
+// PID tuning parameters (tested out ok from 20c for temperature control)
+double Kp = 80.0;   // Proportional gain - aggressive for temperature control
+double Ki = 10.0;    // Integral gain - moderate to eliminate steady-state error
+double Kd = 0.1;    // Derivative gain - helps reduce overshoot
 
 // PID variables
 double currentTemp, pidOutput, setpoint;
+bool thermistorConnected = true;  // Track thermistor connection state
 PID tempPID(&currentTemp, &pidOutput, &setpoint, Kp, Ki, Kd, DIRECT); // REVERSE because higher DAC = lower buck voltage
 
 // PWM instances
@@ -56,7 +57,7 @@ void updatePIDControl();
 void setDACOutput(double voltage);
 void processSerialInput();
 void parseAndUpdatePID(String input);
-void updatePIDParameters(double newKp, double newKi, double newKd);
+void updatePIDParameters(double newKp, double newKi, double newKd, double newTemp);
 
 void setup() {
   Serial.begin(115200);
@@ -76,7 +77,7 @@ void setup() {
   
   Serial.println("System initialization complete!");
   Serial.println("Temp(°C)\tPID Out\tDAC(V)\tTime(ms)");
-  Serial.println("\nPID Tuning: Send 'Kp,Ki,Kd' (e.g., '2.5,0.1,0.05') to update parameters");
+  Serial.println("\nPID Tuning: Send 'Kp,Ki,Kd,Temp' (e.g., '2.5,0.1,0.05,5.0') to update parameters and setpoint");
 }
 
 void loop() {
@@ -158,7 +159,24 @@ double readTemperature() {
   // Circuit: 2.44V -> Thermistor -> A7 -> 5.2k -> GND
   // V_A7 = THERMISTOR_VCC * R_series / (R_thermistor + R_series)
   // Solving for R_thermistor: R_thermistor = R_series * (THERMISTOR_VCC - V_A7) / V_A7
-  double thermistorResistance = SERIES_RESISTOR * (THERMISTOR_VCC - voltage) / voltage;
+  double thermistorResistance;
+  
+  // Check for disconnection (voltage very close to VCC or GND)
+  if (voltage >= (THERMISTOR_VCC - 0.1) || voltage <= 0.1) {
+    if (thermistorConnected) {
+      Serial.println("WARNING: Thermistor appears to be disconnected!");
+      thermistorConnected = false;
+    }
+    return 999.99; // Return an impossible temperature to indicate error
+  }
+  
+  thermistorResistance = SERIES_RESISTOR * (THERMISTOR_VCC - voltage) / voltage;
+  
+  // If we get here, thermistor is connected
+  if (!thermistorConnected) {
+    Serial.println("INFO: Thermistor reconnected - resuming normal operation");
+    thermistorConnected = true;
+  }
   
   // // Debug output (remove after testing)
   // static unsigned long lastDebug = 0;
@@ -189,10 +207,15 @@ void updatePIDControl() {
   // Read current temperature
   currentTemp = readTemperature();
   
-  // Compute PID output
-  tempPID.Compute();
+  if (!thermistorConnected) {
+    // Set safe voltage (2V) when thermistor is disconnected
+    // For 10-bit DAC (0-1023), 2V is approximately (2.0/3.3)*1023 ≈ 620
+    setDACOutput(620);
+    return;
+  }
   
-  // Set DAC output
+  // Normal operation - compute PID output
+  tempPID.Compute();
   setDACOutput(pidOutput);
 }
 
@@ -228,27 +251,30 @@ void processSerialInput() {
 }
 
 void parseAndUpdatePID(String input) {
-  // Parse input format: "Kp,Ki,Kd" (e.g., "2.5,0.1,0.05")
+  // Parse input format: "Kp,Ki,Kd,Temp" (e.g., "2.5,0.1,0.05,5.0")
   input.trim();  // Remove whitespace
   
   // Find comma positions
   int firstComma = input.indexOf(',');
   int secondComma = input.indexOf(',', firstComma + 1);
+  int thirdComma = input.indexOf(',', secondComma + 1);
   
-  if (firstComma == -1 || secondComma == -1) {
-    Serial.println("ERROR: Invalid format. Use 'Kp,Ki,Kd' (e.g., '2.5,0.1,0.05')");
+  if (firstComma == -1 || secondComma == -1 || thirdComma == -1) {
+    Serial.println("ERROR: Invalid format. Use 'Kp,Ki,Kd,Temp' (e.g., '2.5,0.1,0.05,5.0')");
     return;
   }
   
   // Extract values
   String kpStr = input.substring(0, firstComma);
   String kiStr = input.substring(firstComma + 1, secondComma);
-  String kdStr = input.substring(secondComma + 1);
+  String kdStr = input.substring(secondComma + 1, thirdComma);
+  String tempStr = input.substring(thirdComma + 1);
   
   // Convert to double
   double newKp = kpStr.toDouble();
   double newKi = kiStr.toDouble();
   double newKd = kdStr.toDouble();
+  double newTemp = tempStr.toDouble();
   
   // Validate ranges (basic sanity check)
   if (newKp < 0 || newKp > 1000 || newKi < 0 || newKi > 100 || newKd < 0 || newKd > 100) {
@@ -257,26 +283,36 @@ void parseAndUpdatePID(String input) {
     return;
   }
   
-  // Update PID parameters
-  updatePIDParameters(newKp, newKi, newKd);
+  // Validate temperature range (-20 to +40°C should be reasonable)
+  if (newTemp < -20 || newTemp > 40) {
+    Serial.println("ERROR: Temperature setpoint out of reasonable range (-20°C to +40°C)");
+    return;
+  }
+  
+  // Update PID parameters and temperature setpoint
+  updatePIDParameters(newKp, newKi, newKd, newTemp);
 }
 
-void updatePIDParameters(double newKp, double newKi, double newKd) {
+void updatePIDParameters(double newKp, double newKi, double newKd, double newTemp) {
   // Update global variables
   Kp = newKp;
   Ki = newKi;
   Kd = newKd;
+  setpoint = newTemp;
   
   // Update PID controller
   tempPID.SetTunings(Kp, Ki, Kd);
   
   // Provide feedback
-  Serial.println("=== PID Parameters Updated ===");
+  Serial.println("=== Parameters Updated ===");
   Serial.print("New Kp: ");
   Serial.println(Kp, 3);
   Serial.print("New Ki: ");
   Serial.println(Ki, 3);
   Serial.print("New Kd: ");
   Serial.println(Kd, 3);
-  Serial.println("==============================");
+  Serial.print("New Setpoint: ");
+  Serial.print(setpoint, 1);
+  Serial.println("°C");
+  Serial.println("========================");
 }
