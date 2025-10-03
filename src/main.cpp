@@ -22,8 +22,8 @@
 #define TEMPERATURE_NOMINAL   25.0     // Temperature for nominal resistance (°C)
 #define B_COEFFICIENT         3950.0   // Beta coefficient
 #define SERIES_RESISTOR       5200.0   // Value of the series resistor (ohms) A7 to GND
-#define ADC_REFERENCE         3.3    // ADC reference voltage (MCU default)
-#define THERMISTOR_VCC        2.44   // Thermistor circuit supply voltage
+#define ADC_REFERENCE         2.23    // ADC reference voltage (MCU default)
+#define THERMISTOR_VCC        2.048   // Thermistor circuit supply voltage
 #define ADC_RESOLUTION        1024.0   // 10-bit ADC (2^10)
 
 // PID configuration
@@ -125,7 +125,7 @@ void initializePWM() {
 
 void initializeTemperatureControl() {
   // Set up ADC reference to default 3.3V
-  analogReference(AR_DEFAULT);  // Use default 3.3V reference
+  analogReference(AR_INTERNAL2V23);  // Use default 3.3V reference
   
   // Initialize PID
   setpoint = TARGET_TEMP;
